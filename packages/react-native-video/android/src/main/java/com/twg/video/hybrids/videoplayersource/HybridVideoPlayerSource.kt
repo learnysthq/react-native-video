@@ -51,6 +51,11 @@ class HybridVideoPlayerSource(): HybridVideoPlayerSourceSpec() {
     }
   }
 
+  fun canRetryWithL3(): Boolean {
+    val drm = config.drm ?: return false
+    return drmManager?.canRetryWithL3(drm) == true
+  }
+
   @UnstableApi
   fun rebuildWithL3() {
     val drm = config.drm ?: return

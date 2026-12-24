@@ -12,6 +12,9 @@ import java.util.UUID
 interface DRMManagerSpec {
   var forceL3: Boolean
 
+  /** Whether playback that failed in the secure decoder can be tried again at L3. */
+  fun canRetryWithL3(drmParams: NativeDrmParams): Boolean = true
+
   fun buildDrmSessionManager(drmParams: NativeDrmParams): DrmSessionManager {
     val drmScheme = drmParams.type ?: "widevine"
     val drmUuid = Util.getDrmUuid(drmScheme)

@@ -555,12 +555,14 @@ class HybridVideoPlayer() : HybridVideoPlayerSpec() {
     }
 
     override fun onPlayerError(error: PlaybackException) {
-      if (!hasRetriedWithL3 && isSecureDecoderError(error)) {
+      val canRetryWithL3 = (source as? HybridVideoPlayerSource)?.canRetryWithL3() == true
+      if (!hasRetriedWithL3 && canRetryWithL3 && isSecureDecoderError(error)) {
         hasRetriedWithL3 = true
         Log.w(TAG, "Secure decoder failed, retrying with L3 software DRM", error)
         retryWithL3()
         return
       }
+      Log.e(TAG, "Playback failed: ${error.errorCodeName}", error)
       status = VideoPlayerStatus.ERROR
       stopProgressUpdates()
     }

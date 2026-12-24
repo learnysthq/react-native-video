@@ -2,6 +2,7 @@ package com.twg.videodrm.DRMManager
 
 import android.content.Context
 import androidx.annotation.OptIn
+import androidx.media3.common.C
 import androidx.media3.common.MediaItem.DrmConfiguration
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.common.util.Util
@@ -45,6 +46,11 @@ class DRMManager(val source: NativeVideoPlayerSource) : DRMManagerSpec {
     get() {
       return NitroModules.applicationContext ?: throw Error("Context is not found")
     }
+
+  // An offline licence exists only at the level it was stored at, so L3 cannot open an L1 one.
+  // Retrying would only replace the decoder error with "licence file not found".
+  override fun canRetryWithL3(drmParams: NativeDrmParams): Boolean =
+    drmParams.offlineKeyId.isNullOrEmpty()
 
   private var headersHash = -1
   private var httpDataSourceFactory: OkHttpDataSource.Factory? = null
@@ -131,6 +137,52 @@ class DRMManager(val source: NativeVideoPlayerSource) : DRMManagerSpec {
       return httpDataSourceFactory ?: throw Error("Couldn't build HttpDataSourceFactory")
   }
 
+  private fun setSecurityLevel(mediaDrm: FrameworkMediaDrm, level: String) {
+    try {
+      mediaDrm.setPropertyString("securityLevel", level)
+    } catch (e: Exception) {
+      Log.w(TAG, "Could not set Widevine securityLevel $level", e)
+    }
+  }
+
+  @OptIn(UnstableApi::class)
+  private fun hasOfflineLicense(mediaDrm: FrameworkMediaDrm, keySetId: ByteArray): Boolean {
+    var sessionId: ByteArray? = null
+    return try {
+      sessionId = mediaDrm.openSession()
+      mediaDrm.restoreKeys(sessionId, keySetId)
+      true
+    } catch (e: Exception) {
+      Log.w(TAG, "Offline licence is not stored at this Widevine level", e)
+      false
+    } finally {
+      sessionId?.let { mediaDrm.closeSession(it) }
+    }
+  }
+
+  // Widevine keeps offline licences per security level: open the one the label names.
+  // lstdrmv2 from March 2026 up to 3.1.144 labelled licences L3 but stored them at the device default level,
+  // so an L3 licence that is not there is looked up at the default level instead.
+  @OptIn(UnstableApi::class)
+  private fun createMediaDrm(uuid: UUID, label: String?, keySetId: ByteArray?): FrameworkMediaDrm {
+    val mediaDrm = FrameworkMediaDrm.newInstance(uuid)
+    if (uuid != C.WIDEVINE_UUID) return mediaDrm
+
+    if (keySetId == null) {
+      // When L1 secure decoder fails (e.g. MTK SVP crash), retry with L3
+      if (forceL3) setSecurityLevel(mediaDrm, "L3")
+      return mediaDrm
+    }
+    if (label == "L1") {
+      setSecurityLevel(mediaDrm, "L1")
+      return mediaDrm
+    }
+    setSecurityLevel(mediaDrm, "L3")
+    if (hasOfflineLicense(mediaDrm, keySetId)) return mediaDrm
+    mediaDrm.release()
+    return FrameworkMediaDrm.newInstance(uuid)
+  }
+
   @OptIn(UnstableApi::class)
   override fun buildDrmSessionManager(
     drmParams: NativeDrmParams,
@@ -138,7 +190,13 @@ class DRMManager(val source: NativeVideoPlayerSource) : DRMManagerSpec {
     retryCount: Int
   ): DrmSessionManager {
     val uuid = drmUuid ?: throw Error("DRM UUID is not set")
-    val mediaDrm = FrameworkMediaDrm.newInstance(uuid)
+
+    // Native DRM module returns format "L1#<base64(keySetIdBytes)>" or "L3#<...>"
+    val offlineKeyId = drmParams.offlineKeyId?.takeIf { it.isNotEmpty() }
+    val offlineKeySetId = offlineKeyId
+      ?.let { Base64.decode(it.substringAfter("#"), Base64.DEFAULT) }
+      ?.takeIf { it.isNotEmpty() }
+    val mediaDrm = createMediaDrm(uuid, offlineKeyId?.substringBefore("#", ""), offlineKeySetId)
     val drmCallback = HttpMediaDrmCallback(
       drmParams.licenseUrl,
       getHttpDataSourceFactory(),
@@ -146,11 +204,6 @@ class DRMManager(val source: NativeVideoPlayerSource) : DRMManagerSpec {
 
     drmParams.licenseHeaders?.forEach { (key, value) ->
       drmCallback.setKeyRequestProperty(key, value)
-    }
-
-    // When L1 secure decoder fails (e.g. MTK SVP crash), retry with L3
-    if (forceL3) {
-      mediaDrm.setPropertyString("securityLevel", "L3")
     }
 
     val builder = DefaultDrmSessionManager.Builder()
@@ -163,19 +216,8 @@ class DRMManager(val source: NativeVideoPlayerSource) : DRMManagerSpec {
     val drmSessionManager = builder.build(drmCallback)
 
     // ✅ handle offline keyset (same as old ExoPlayer)
-    // Native DRM module returns format "L3#<base64(keySetIdBytes)>" — strip the prefix before decoding
-    val offlineKeySetId = drmParams.offlineKeyId // or pass explicitly
-
-    if (!offlineKeySetId.isNullOrEmpty()) {
-      val keyIdBase64 = if (offlineKeySetId.contains("#")) {
-        offlineKeySetId.substringAfter("#")
-      } else {
-        offlineKeySetId
-      }
-      val offlineAssetKeyId = Base64.decode(keyIdBase64, Base64.DEFAULT)
-      if (offlineAssetKeyId.isNotEmpty()) {
-        drmSessionManager.setMode(DefaultDrmSessionManager.MODE_QUERY, offlineAssetKeyId)
-      }
+    if (offlineKeySetId != null) {
+      drmSessionManager.setMode(DefaultDrmSessionManager.MODE_QUERY, offlineKeySetId)
     }
 
     return drmSessionManager
@@ -194,5 +236,9 @@ class DRMManager(val source: NativeVideoPlayerSource) : DRMManagerSpec {
     }
 
     return configurationBuilder.build()
+  }
+
+  private companion object {
+    const val TAG = "LYST DRMManager.kt"
   }
 }
